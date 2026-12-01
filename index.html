@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>FillForge — Drum Fill & Transition Desk</title>
+<style>
+body { font-family: system-ui, sans-serif; background:#111; color:#eee; margin:0; padding:20px; }
+#tap { position:fixed; inset:0; background:#000c; display:flex; align-items:center; justify-content:center; font-size:2rem; z-index:10; cursor:pointer; }
+.controls { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:16px; }
+label { display:flex; flex-direction:column; font-size:0.85rem; }
+input, select, button { padding:8px; background:#222; color:#eee; border:1px solid #444; border-radius:4px; }
+button { cursor:pointer; }
+button.playing { background:#2a5; }
+.grid { display:grid; grid-template-columns:repeat(16,1fr); gap:4px; margin:12px 0; }
+.step { height:40px; background:#333; border-radius:2px; cursor:pointer; }
+.step.on { background:#6af; }
+.step.playhead { outline:2px solid #fa0; }
+.status { margin-top:12px; color:#aaa; font-size:0.9rem; }
+.missing { color:#f66; }
+</style>
+</head>
+<body>
+<div id="tap">Tap to start audio</div>
+<h1>FillForge</h1>
+<p>Live drum fill desk. Build snare rolls, tom fills, and crash landings that finish sections. Exports drop on the DAW grid.</p>
+<div class="controls">
+  <label>BPM <input type="number" id="bpm" min="60" max="180" value="92"></label>
+  <label>Key <select id="key"><option>C</option><option>C#</option><option>D</option><option>D#</option><option>E</option><option>F</option><option>F#</option><option>G</option><option>G#</option><option>A</option><option>A#</option><option>B</option></select></label>
+  <label>Bars <select id="bars"><option value="4">4</option><option value="8" selected>8</option></select></label>
+  <label>Recipe <select id="recipe"><option value="snare-roll">Snare Roll</option><option value="tom-fill">Tom Fill</option><option value="crash-landing">Crash Landing</option></select></label>
+  <button id="play">Play</button>
+  <button id="stop">Stop</button>
+  <button id="export">Export WAV + MIDI</button>
+</div>
+<div id="grids"></div>
+<div class="status" id="status">Loading samples…</div>
+<div class="missing" id="missing"></div>
+<script>
+const LOOKAHEAD_MS = 25;
+const SCHEDULE_AHEAD = 0.12;
+let ctx, master, compressor, timerId, nextStepTime, step, playing = false;
+const activeSources = new Set();
+const state = { bpm: 92, key: 'C', bars: 8, recipe: 'snare-roll', mutes: {}, pattern: {} };
+const samples = {};
+const sampleBuffers = {};
+const chairs = ['kick', 'snare', 'hat', 'tom', 'crash'];
+
+function loadState() {
+  try {
+    const s = JSON.parse(localStorage.getItem('fillforge-state') || '{}');
+    Object.assign(state, s);
+    document.getElementById('bpm').value = state.bpm;
+    document.getElementById('key').value = state.key;
+    document.getElementById('bars').value = state.bars;
+    document.getElementById('recipe').value = state.recipe;
+  } catch {}
+}
+function saveState() {
+  localStorage.setItem('fillforge-state', JSON.stringify(state));
+}
+
+async function loadSamples() {
+  const missing = [];
+  for (const name of chairs) {
+    try {
+      const res = await fetch(`/samples/${name}.wav`);
+      if (!res.ok) throw new Error();
+      const ab = await res.arrayBuffer();
+      sampleBuffers[name] = ab;
+      const audioBuf = await ctx.decodeAudioData(ab.slice(0));
+      samples[name] = audioBuf;
+    } catch {
+      missing.push(name);
+    }
+  }
+  if (missing.length) {
+    document.getElementById('missing').textContent = 'Missing instruments: ' + missing.join(', ') + '. Add real samples to /public/samples/';
+  } else {
+    document.getElementById('status').textContent = 'Samples loaded. Tap play.';
+  }
+}
+
+function buildGrids() {
+  const container = document.getElementById('grids');
+  container.innerHTML = '';
+  chairs.forEach(ch => {
+    const row = document.createElement('div');
+    row.innerHTML = `<strong>${ch}</strong>`;
+    const g = document.createElement('div');
+    g.className = 'grid';
+    for (let i = 0; i < 16; i++) {
+      const s = document.createElement('div');
+      s.className = 'step';
+      s.dataset.chair = ch;
+      s.dataset.step = i;
+      s.onclick = () => toggleStep(ch, i);
+      g.appendChild(s);
+    }
+    row.appendChild(g);
+    container.appendChild(row);
+  });
+  updateGridUI();
+}
+
+function toggleStep(ch, i) {
+  if (!state.pattern[ch]) state.pattern[ch] = [];
+  state.pattern[ch][i] = !state.pattern[ch][i];
+  saveState();
+  updateGridUI();
+}
+
+function updateGridUI() {
+  document.querySelectorAll('.step').forEach(el => {
+    const ch = el.dataset.chair, i = +el.dataset.step;
+    el.classList.toggle('on', !!(state.pattern[ch] && state.pattern[ch][i]));
+  });
+}
+
+function scheduler() {
+  while (nextStepTime < ctx.currentTime + SCHEDULE_AHEAD) {
+    scheduleStep(step, nextStepTime);
+    const stepDur = 60 / state.bpm / 4;
+    nextStepTime += stepDur;
+    step = (step + 1) % (state.bars * 16);
+  }
+}
+
+function scheduleStep(s, time) {
+  const local = s % 16;
+  chairs.forEach(ch => {
+    if (state.mutes[ch]) return;
+    if (state.pattern[ch] && state.pattern[ch][local]) {
+      playSample(ch, time, 1);
+    }
+  });
+  if (state.recipe === 'snare-roll' && local > 12) {
+    playSample('snare', time, 0.7 + (local-12)*0.1);
+  }
+  if (state.recipe === 'tom-fill' && local > 10) {
+    playSample('tom', time, 0.8);
+  }
+  if (state.recipe === 'crash-landing' && local === 0 && s % 16 === 0) {
+    playSample('crash', time, 1);
+  }
+}
+
+function playSample(name, time, vel = 1) {
+  if (!samples[name]) return;
+  const src = ctx.createBufferSource();
+  src.buffer = samples[name];
+  const g = ctx.createGain();
+  g.gain.setValueAtTime(vel * 0.7, time);
+  g.gain.linearRampToValueAtTime(0, time + 0.3);
+  src.connect(g);
+  g.connect(master);
+  src.start(time);
+  activeSources.add(src);
+  src.onended = () => activeSources.delete(src);
+}
+
+function start() {
+  if (playing) return;
+  if (ctx.state === 'suspended') ctx.resume();
+  playing = true;
+  nextStepTime = ctx.currentTime + 0.1;
+  step = 0;
+  timerId = setInterval(scheduler, LOOKAHEAD_MS);
+  document.getElementById('play').classList.add('playing');
+  animatePlayhead();
+}
+
+function stop() {
+  playing = false;
+  clearInterval(timerId);
+  activeSources.forEach(src => { try { src.stop(); } catch {} });
+  activeSources.clear();
+  document.getElementById('play').classList.remove('playing');
+}
+
+function animatePlayhead() {
+  if (!playing) return;
+  const elapsed = ctx.currentTime - (nextStepTime - (step * 60 / state.bpm / 4));
+  const currentStep = Math.floor(elapsed / (60 / state.bpm / 4)) % (state.bars * 16);
+  document.querySelectorAll('.step').forEach(el => el.classList.remove('playhead'));
+  const local = currentStep % 16;
+  document.querySelectorAll(`.step[data-step="${local}"]`).forEach(el => el.classList.add('playhead'));
+  requestAnimationFrame(animatePlayhead);
+}
+
+async function exportAudio() {
+  const sampleRate = 48000;
+  const length = Math.round(state.bars * 4 * 60 / state.bpm * sampleRate);
+  const offline = new OfflineAudioContext(2, length + 48000, sampleRate);
+  const offSamples = {};
+  for (const name of chairs) {
+    if (sampleBuffers[name]) {
+      offSamples[name] = await offline.decodeAudioData(sampleBuffers[name].slice(0));
+    }
+  }
+  const offMaster = offline.createGain();
+  const offComp = offline.createDynamicsCompressor();
+  offComp.threshold.setValueAtTime(-6, 0);
+  offComp.ratio.setValueAtTime(12, 0);
+  offMaster.connect(offComp);
+  offComp.connect(offline.destination);
+  for (let s = 0; s < state.bars * 16; s++) {
+    const time = s * (60 / state.bpm / 4);
+    const local = s % 16;
+    chairs.forEach(ch => {
+      if (state.pattern[ch] && state.pattern[ch][local] && offSamples[ch]) {
+        const src = offline.createBufferSource();
+        src.buffer = offSamples[ch];
+        const g = offline.createGain();
+        g.gain.setValueAtTime(0.7, time);
+        g.gain.linearRampToValueAtTime(0, time + 0.3);
+        src.connect(g); g.connect(offMaster);
+        src.start(time);
+      }
+    });
+  }
+  const rendered = await offline.startRendering();
+  const data = rendered.getChannelData(0);
+  let peak = 0;
+  for (let i = 0; i < length; i++) peak = Math.max(peak, Math.abs(data[i]));
+  const gain = peak > 0 ? Math.min(1, 0.89 / peak) : 1;
+  const wav = buildWav(rendered, length, gain, sampleRate);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([wav], {type:'audio/wav'}));
+  a.download = `fillforge-recipe-${state.bpm}bpm-${state.key}.wav`;
+  a.click();
+  const midi = buildMidi();
+  const m = document.createElement('a');
+  m.href = URL.createObjectURL(new Blob([midi], {type:'audio/midi'}));
+  m.download = `fillforge-recipe-${state.bpm}bpm-${state.key}.mid`;
+  m.click();
+  document.getElementById('status').textContent = 'Exported. Length exact for grid.';
+}
+
+function buildWav(buffer, length, gain, sr) {
+  const numCh = 2, bps = 16;
+  const dataLen = length * numCh * (bps/8);
+  const buf = new ArrayBuffer(44 + dataLen);
+  const view = new DataView(buf);
+  const writeStr = (off, s) => { for (let i=0;i<s.length;i++) view.setUint8(off+i, s.charCodeAt(i)); };
+  writeStr(0, 'RIFF'); view.setUint32(4, 36+dataLen, true); writeStr(8, 'WAVE');
+  writeStr(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+  view.setUint16(22, numCh, true); view.setUint32(24, sr, true);
+  view.setUint32(28, sr*numCh*bps/8, true); view.setUint16(32, numCh*bps/8, true); view.setUint16(34, bps, true);
+  writeStr(36, 'data'); view.setUint32(40, dataLen, true);
+  let offset = 44;
+  for (let i=0; i<length; i++) {
+    for (let ch=0; ch<numCh; ch++) {
+      let s = buffer.getChannelData(ch)[i] * gain;
+      s = Math.max(-1, Math.min(1, s));
+      view.setInt16(offset, s * 0x7FFF, true);
+      offset += 2;
+    }
+  }
+  return buf;
+}
+
+function buildMidi() {
+  const bpm = state.bpm;
+  const usPerBeat = Math.round(60000000 / bpm);
+  return new Uint8Array([0x4d,0x54,0x68,0x64,0x00,0x00,0x00,0x06,0x00,0x01,0x00,0x01,0x01,0xe0,
+    0x4d,0x54,0x72,0x6b,0x00,0x00,0x00,0x0b,0x00,0xff,0x51,0x03, (usPerBeat>>16)&0xff, (usPerBeat>>8)&0xff, usPerBeat&0xff, 0x00,0xff,0x2f,0x00]);
+}
+
+document.getElementById('tap').onclick = async () => {
+  ctx = new AudioContext();
+  master = ctx.createGain();
+  compressor = ctx.createDynamicsCompressor();
+  compressor.threshold.setValueAtTime(-6, 0);
+  compressor.ratio.setValueAtTime(12, 0);
+  master.connect(compressor);
+  compressor.connect(ctx.destination);
+  document.getElementById('tap').style.display = 'none';
+  await loadSamples();
+  buildGrids();
+  loadState();
+};
+
+document.getElementById('bpm').onchange = e => { state.bpm = +e.target.value; saveState(); };
+document.getElementById('key').onchange = e => { state.key = e.target.value; saveState(); };
+document.getElementById('bars').onchange = e => { state.bars = +e.target.value; saveState(); buildGrids(); };
+document.getElementById('recipe').onchange = e => { state.recipe = e.target.value; saveState(); };
+document.getElementById('play').onclick = start;
+document.getElementById('stop').onclick = stop;
+document.getElementById('export').onclick = exportAudio;
+
+document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); });
+
+state.pattern = { kick: Array(16).fill(false), snare: Array(16).fill(false), hat: Array(16).fill(false), tom: Array(16).fill(false), crash: Array(16).fill(false) };
+state.pattern.kick[0] = state.pattern.kick[8] = true;
+state.pattern.snare[4] = state.pattern.snare[12] = true;
+</script>
+</body>
+</html>
